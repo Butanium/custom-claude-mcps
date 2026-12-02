@@ -71,8 +71,8 @@ def fetch_unread(
         recipient: Inbox owner. Defaults to "team-lead". Non-lead recipients
             are also supported: their transcript is located by matching the
             spawn prompt (in team config) against the first
-            `<teammate-message teammate_id="team-lead">` block in the JSONL
-            files under their cwd's project dir.
+            `<teammate-message>` block from their spawner (team-lead, or the
+            member's `spawnedBy`) in the JSONL files under their cwd's project dir.
         include_delivered: If True, return the full inbox (including already
             delivered entries). Defaults to False.
         include_protocol: If True, include structured protocol payloads

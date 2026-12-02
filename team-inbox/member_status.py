@@ -231,8 +231,11 @@ def _status_line(
 def _lead_session_ids(config: dict, procs: dict[str, dict] | None) -> list[str]:
     """The lead's session id(s): the one recorded at team creation, plus the
     `--parent-session-id` live teammates were launched with. They differ once
-    the lead resumes into a forked session; the team keeps its old name."""
-    sids = [p.get("parent_session_id") for p in (procs or {}).values()]
+    the lead resumes into a forked session; the team keeps its old name.
+    A teammate spawned by another teammate (`spawnedBy`, nested-teammates cli
+    patch) was launched with its spawner's session id, so it is skipped."""
+    nested = {m.get("name") for m in config.get("members", []) if m.get("spawnedBy")}
+    sids = [p.get("parent_session_id") for n, p in (procs or {}).items() if n not in nested]
     sids.append(config.get("leadSessionId"))
     return list(dict.fromkeys(s for s in sids if s))
 
@@ -327,7 +330,8 @@ def member_status_report(team_name: str, member: str | None = None) -> str:
         if sid:
             work = _describe_inflight(_inflight(sid, transcript), cwd, sid)
 
-        head = f"{name} ({m.get('model', '?')}{', in-process' if in_process and not is_lead else ''})"
+        spawned_by = f", spawned by {m['spawnedBy']}" if m.get("spawnedBy") else ""
+        head = f"{name} ({m.get('model', '?')}{', in-process' if in_process and not is_lead else ''}{spawned_by})"
         lines = [head, "  " + _status_line(turn_state(transcript), pane_state, bool(work), running, now)]
         if running:
             lines.append(f"  pane: {pane_state}" + (f' — "{title}"' if title else ""))

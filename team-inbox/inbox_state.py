@@ -90,8 +90,11 @@ def _encode_cwd(cwd: str) -> str:
     return f"{slug[:200]}-{b36}"
 
 
-def _first_lead_message(transcript_path: Path, start: int = 0) -> str | None:
-    """Inner text of the first `<teammate-message teammate_id="team-lead">` block.
+def _first_lead_message(transcript_path: Path, start: int = 0, sender: str = "team-lead") -> str | None:
+    """Inner text of the first `<teammate-message teammate_id="<sender>">` block.
+
+    `sender` is whoever spawned the teammate: team-lead, or the teammate named
+    in the member's `spawnedBy` (nested-teammates cli patch, see `spawner_of`).
 
     Scans ~50 lines of the JSONL from line `start` — the spawn prompt arrives
     near the top of every teammate's transcript, or right after the inherited
@@ -116,14 +119,15 @@ def _first_lead_message(transcript_path: Path, start: int = 0) -> str | None:
                 if not content.lstrip().startswith("<teammate-message"):
                     continue
                 for m in TEAMMATE_MSG_PATTERN.finditer(content):
-                    if m.group(1) == "team-lead":
+                    if m.group(1) == sender:
                         return m.group(2)
     except OSError:
         return None
     return None
 
 
-def _fork_teammate_transcript(team_name: str, member_name: str, prompt: str) -> Path | None:
+def _fork_teammate_transcript(team_name: str, member_name: str, prompt: str,
+                              sender: str = "team-lead") -> Path | None:
     """Transcript of a teammate forked from the lead's context, via the sidecar
     the fork-teammate launcher writes (`teams/<team>/fork-teammates/<name>.json`).
 
@@ -138,20 +142,29 @@ def _fork_teammate_transcript(team_name: str, member_name: str, prompt: str) -> 
         start = int(info["forkLine"])
     except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
         return None
-    first = _first_lead_message(transcript, start=start)
+    first = _first_lead_message(transcript, start=start, sender=sender)
     if first is not None and first.strip() == prompt:
         return transcript
     return None
+
+
+def spawner_of(member: dict) -> str:
+    """Who spawned a member: the teammate in `spawnedBy`, else team-lead.
+
+    The nested-teammates cli patch (scripts/cli-patches/patches/nested-teammates.py)
+    lets a tmux teammate spawn teammates and records the spawner as `spawnedBy`
+    in the new member's entry; the spawn prompt then arrives from that teammate."""
+    return member.get("spawnedBy") or "team-lead"
 
 
 def find_member_transcript(team_name: str, member_name: str) -> Path | None:
     """Locate a non-lead member's JSONL transcript via spawn-prompt match.
 
     The team config records each member's `cwd` and `prompt` (the spawn
-    prompt the lead sent at TeamCreate/Agent time). That prompt arrives in
-    the teammate's transcript as the first `<teammate-message
-    teammate_id="team-lead">` block. We glob the project dir for the
-    member's cwd and return the JSONL whose first such block matches.
+    prompt sent at TeamCreate/Agent time). That prompt arrives in the
+    teammate's transcript as the first `<teammate-message teammate_id="X">`
+    block, where X is its spawner (`spawner_of`). We glob the project dir
+    for the member's cwd and return the JSONL whose first such block matches.
     In-process teammates write under the lead's session dir instead (see
     `_in_process_teammate_transcript`).
 
@@ -172,16 +185,17 @@ def find_member_transcript(team_name: str, member_name: str) -> Path | None:
     if not cwd or not prompt:
         return None
     target = prompt.strip()
+    sender = spawner_of(member)
     project_dir = PROJECTS_ROOT / _encode_cwd(cwd)
     if member.get("backendType") == "in-process":
         return _in_process_teammate_transcript(project_dir, team_name, member_name, target)
-    fork = _fork_teammate_transcript(team_name, member_name, target)
+    fork = _fork_teammate_transcript(team_name, member_name, target, sender)
     if fork is not None:
         return fork
     if not project_dir.exists():
         return None
     for jsonl in project_dir.glob("*.jsonl"):
-        first = _first_lead_message(jsonl)
+        first = _first_lead_message(jsonl, sender=sender)
         if first is not None and first.strip() == target:
             return jsonl
     return None
