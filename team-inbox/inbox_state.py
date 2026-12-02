@@ -90,115 +90,117 @@ def _encode_cwd(cwd: str) -> str:
     return f"{slug[:200]}-{b36}"
 
 
-def _first_lead_message(transcript_path: Path, start: int = 0, sender: str = "team-lead") -> str | None:
-    """Inner text of the first `<teammate-message teammate_id="<sender>">` block.
+JOIN_SLACK_S = 10  # a member's transcript is written after its config entry; allow small clock/order slack
+TAIL_BYTES = 1 << 20
+HEAD_LINES = 50
 
-    `sender` is whoever spawned the teammate: team-lead, or the teammate named
-    in the member's `spawnedBy` (nested-teammates cli patch, see `spawner_of`).
 
-    Scans ~50 lines of the JSONL from line `start` — the spawn prompt arrives
-    near the top of every teammate's transcript, or right after the inherited
-    history for a forked teammate.
-    """
+def _row_owner(entry: dict) -> tuple[str, str] | None:
+    team, name = entry.get("teamName"), entry.get("agentName")
+    return (team, name) if isinstance(team, str) and team and isinstance(name, str) and name else None
+
+
+def transcript_owner(path: Path) -> tuple[str, str] | None:
+    """(teamName, agentName) of the teammate that last wrote to this transcript.
+
+    Every row a teammate process writes carries its team and agent name; the
+    lead's rows carry neither. The last such row names the owner: a fork's
+    inherited history names its spawner, a resurrected transcript names the pane
+    that resumed it. Reads the last MiB, or the first rows when no row there
+    carries a name (a single huge row at the tail)."""
     try:
-        with transcript_path.open() as f:
-            for i, line in enumerate(f):
-                if i < start:
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            f.seek(max(0, size - TAIL_BYTES))
+            chunk = f.read()
+            lines = chunk.split(b"\n")
+            if size > TAIL_BYTES:
+                lines = lines[1:]  # partial first line
+            for line in reversed(lines):
+                if b'"agentName"' not in line:
                     continue
-                if i > start + 50:
-                    return None
                 try:
-                    entry = json.loads(line)
+                    owner = _row_owner(json.loads(line))
                 except json.JSONDecodeError:
                     continue
-                if entry.get("type") != "user":
+                if owner:
+                    return owner
+            if size <= TAIL_BYTES:
+                return None
+            f.seek(0)
+            for i, line in enumerate(f):
+                if i >= HEAD_LINES:
+                    break
+                try:
+                    owner = _row_owner(json.loads(line))
+                except json.JSONDecodeError:
                     continue
-                content = entry.get("message", {}).get("content")
-                if not isinstance(content, str):
-                    continue
-                if not content.lstrip().startswith("<teammate-message"):
-                    continue
-                for m in TEAMMATE_MSG_PATTERN.finditer(content):
-                    if m.group(1) == sender:
-                        return m.group(2)
+                if owner:
+                    return owner
     except OSError:
         return None
     return None
 
 
-def _fork_teammate_transcript(team_name: str, member_name: str, prompt: str,
-                              sender: str = "team-lead") -> Path | None:
-    """Transcript of a teammate forked from the lead's context, via the sidecar
-    the fork-teammate launcher writes (`teams/<team>/fork-teammates/<name>.json`).
-
-    A fork's transcript opens with the lead's whole history, so its spawn prompt
-    sits at line `forkLine`, not near the top. Matching the prompt there keeps a
-    stale sidecar from shadowing a later non-fork teammate of the same name.
-    """
-    sidecar = TEAMS_ROOT / team_name / "fork-teammates" / f"{member_name}.json"
-    try:
-        info = json.loads(sidecar.read_text())
-        transcript = Path(info["transcript"])
-        start = int(info["forkLine"])
-    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
-        return None
-    first = _first_lead_message(transcript, start=start, sender=sender)
-    if first is not None and first.strip() == prompt:
-        return transcript
-    return None
-
-
-def spawner_of(member: dict) -> str:
-    """Who spawned a member: the teammate in `spawnedBy`, else team-lead.
-
-    The nested-teammates cli patch (scripts/cli-patches/patches/nested-teammates.py)
-    lets a tmux teammate spawn teammates and records the spawner as `spawnedBy`
-    in the new member's entry; the spawn prompt then arrives from that teammate."""
-    return member.get("spawnedBy") or "team-lead"
+def _fork_sidecars(team_name: str) -> dict[str, Path]:
+    """Member name -> transcript, from the sidecars the fork-teammate launcher
+    writes (`teams/<team>/fork-teammates/<name>.json`). A fork may land in a
+    project dir other than its member cwd, so its path is taken from there."""
+    out: dict[str, Path] = {}
+    for sidecar in (TEAMS_ROOT / team_name / "fork-teammates").glob("*.json"):
+        try:
+            out[sidecar.stem] = Path(json.loads(sidecar.read_text())["transcript"])
+        except (OSError, json.JSONDecodeError, KeyError, TypeError):
+            continue
+    return out
 
 
 def find_member_transcript(team_name: str, member_name: str) -> Path | None:
-    """Locate a non-lead member's JSONL transcript via spawn-prompt match.
+    """Locate a non-lead member's JSONL transcript.
 
-    The team config records each member's `cwd` and `prompt` (the spawn
-    prompt sent at TeamCreate/Agent time). That prompt arrives in the
-    teammate's transcript as the first `<teammate-message teammate_id="X">`
-    block, where X is its spawner (`spawner_of`). We glob the project dir
-    for the member's cwd and return the JSONL whose first such block matches.
+    Candidates are the JSONLs in the project dirs of the member's cwd and the
+    lead's cwd, plus the member's fork sidecar, written to since the member
+    joined (`joinedAt`, so an earlier member of the same name is skipped). A
+    candidate is the member's when its last named row (`transcript_owner`) is
+    this team and name; the most recently written one wins. This needs nothing
+    from the member entry but cwd and joinedAt: 2.1.332+ no longer stores the
+    spawn prompt that older versions of this lookup matched on.
+
     In-process teammates write under the lead's session dir instead (see
     `_in_process_teammate_transcript`).
-
-    Returns None if the team config lacks the `prompt` field (older config
-    shape) or no matching transcript is found.
     """
     config = find_team_config(team_name)
     if config is None:
         return None
-    member = next(
-        (m for m in config.get("members", []) if m.get("name") == member_name),
-        None,
-    )
-    if member is None:
+    members = config.get("members", [])
+    member = next((m for m in members if m.get("name") == member_name), None)
+    if member is None or not member.get("cwd"):
         return None
-    cwd = member.get("cwd")
-    prompt = member.get("prompt")
-    if not cwd or not prompt:
-        return None
-    target = prompt.strip()
-    sender = spawner_of(member)
-    project_dir = PROJECTS_ROOT / _encode_cwd(cwd)
+    joined = member.get("joinedAt")
+    since = joined / 1000 - JOIN_SLACK_S if isinstance(joined, (int, float)) else None
+    project_dirs = [PROJECTS_ROOT / _encode_cwd(member["cwd"])]
     if member.get("backendType") == "in-process":
-        return _in_process_teammate_transcript(project_dir, team_name, member_name, target)
-    fork = _fork_teammate_transcript(team_name, member_name, target, sender)
-    if fork is not None:
-        return fork
-    if not project_dir.exists():
-        return None
-    for jsonl in project_dir.glob("*.jsonl"):
-        first = _first_lead_message(jsonl, sender=sender)
-        if first is not None and first.strip() == target:
-            return jsonl
-    return None
+        return _in_process_teammate_transcript(project_dirs[0], team_name, member_name, since)
+    lead = next((m for m in members if m.get("name") == "team-lead"), None)
+    if lead and lead.get("cwd") and lead["cwd"] != member["cwd"]:
+        project_dirs.append(PROJECTS_ROOT / _encode_cwd(lead["cwd"]))
+
+    forks = _fork_sidecars(team_name)
+    other_forks = {p for n, p in forks.items() if n != member_name}
+    paths = {p for d in project_dirs if d.is_dir() for p in d.glob("*.jsonl")}
+    if member_name in forks:
+        paths.add(forks[member_name])
+    hits: list[tuple[float, Path]] = []
+    for p in paths - other_forks:
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        if since is not None and mtime < since:
+            continue
+        if transcript_owner(p) == (team_name, member_name):
+            hits.append((mtime, p))
+    return max(hits)[1] if hits else None
 
 
 def _subagent_metas(project_dir: Path, session_ids: list[str] | None = None):
@@ -221,18 +223,19 @@ def _subagent_metas(project_dir: Path, session_ids: list[str] | None = None):
 
 
 def _in_process_teammate_transcript(
-    project_dir: Path, team_name: str, member_name: str, prompt: str
+    project_dir: Path, team_name: str, member_name: str, since: float | None
 ) -> Path | None:
     """An in-process teammate writes a subagent-format transcript under the
-    lead's session dir, with teamName/name in its .meta.json. A name reused in
-    the same team is told apart by the spawn prompt; newest wins otherwise."""
-    hits = [
-        t for t, meta in _subagent_metas(project_dir)
-        if meta.get("teamName") == team_name and meta.get("name") == member_name
-    ]
-    exact = [t for t in hits if (_first_lead_message(t) or "").strip() == prompt]
-    pool = exact or hits
-    return max(pool, key=lambda t: t.stat().st_mtime) if pool else None
+    lead's session dir, with teamName/name in its .meta.json. The newest one
+    written since the member joined wins (a name can be reused in a team)."""
+    hits = []
+    for t, meta in _subagent_metas(project_dir):
+        if meta.get("teamName") != team_name or meta.get("name") != member_name:
+            continue
+        mtime = t.stat().st_mtime
+        if since is None or mtime >= since:
+            hits.append((mtime, t))
+    return max(hits)[1] if hits else None
 
 
 def find_named_subagent_transcript(

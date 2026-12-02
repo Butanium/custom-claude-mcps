@@ -2,6 +2,30 @@
 
 Append-only. What changed and why; the README says how things work now.
 
+## 2026-12-02 — team-inbox: find teammate transcripts without the spawn prompt
+
+From 2.1.332 the CLI writes team members without `prompt`, and the lookup matched each
+teammate's transcript on that prompt (first `<teammate-message>` from its spawner), so
+`teammate_status` and `fetch_unread` lost every teammate transcript there.
+
+**Now.** Every row a teammate process writes carries `teamName` and `agentName` (2.1.321
+and 2.1.332 alike; the lead's rows carry neither). A transcript's owner is the last row
+carrying both (`transcript_owner`, last MiB, head fallback). Candidates: JSONLs in the
+member cwd's and the lead cwd's project dirs plus the member's fork sidecar, modified since
+`joinedAt - 10 s`; the most recently written one owned by (team, name) wins. In-process
+members: newest subagent meta with the team and name since `joinedAt`.
+
+**Why the last named row, not the first.** A teammate's fork inherits rows naming the
+spawner, so its first named row is the spawner's; and a teammate pane that `/resume`d an
+older transcript keeps writing to it under its own name. The fork-teammate launcher's
+synthetic row now carries the fork's names, so a fork is its own from creation, and the
+other members' sidecar transcripts are excluded as a second guard.
+
+**Verified.** `tests/test_live_team.py` runs a real lead, a pane teammate and a nested
+teammate on 2.1.321 and 2.1.332 against a mock API: both pass; the previous lookup fails
+every member check on 2.1.332. The fork-teammate skill's `test_nested_fork_live.py` checks
+the lookup tells a teammate from its fork.
+
 ## 2026-11-11 — pdf-viewer: don't put the deny entry in managed settings
 
 **Tried and reverted.** To keep the `deniedMcpServers` entry out of a `settings.json`

@@ -69,10 +69,8 @@ def fetch_unread(
     Args:
         team_name: Name of the team (directory under `~/.claude/teams/`).
         recipient: Inbox owner. Defaults to "team-lead". Non-lead recipients
-            are also supported: their transcript is located by matching the
-            spawn prompt (in team config) against the first
-            `<teammate-message>` block from their spawner (team-lead, or the
-            member's `spawnedBy`) in the JSONL files under their cwd's project dir.
+            are also supported: their transcript is the JSONL under their
+            cwd's project dir whose rows carry their team and agent name.
         include_delivered: If True, return the full inbox (including already
             delivered entries). Defaults to False.
         include_protocol: If True, include structured protocol payloads
@@ -100,9 +98,8 @@ def fetch_unread(
         if transcript is None:
             return (
                 f"Error: could not locate transcript for non-lead recipient "
-                f"'{recipient}'. Either the recipient is unknown, the team "
-                f"config lacks the spawn-prompt field (older config shape), "
-                f"or no JSONL in their cwd's project dir matches."
+                f"'{recipient}'. Either the recipient is unknown or no JSONL "
+                f"written since they joined carries their team and agent name."
             )
 
     inbox = read_inbox(team_name, recipient)

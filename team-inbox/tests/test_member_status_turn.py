@@ -29,8 +29,9 @@ LEAD_CWD, WORK_CWD = str(tmp / "lead"), str(tmp / "work")
 lead_proj, work_proj = projects / _encode_cwd(LEAD_CWD), projects / _encode_cwd(WORK_CWD)
 
 
-def brief(text: str) -> dict:
+def brief(name: str, text: str) -> dict:
     return {"type": "user", "isSidechain": False, "timestamp": "2026-09-26T00:00:00.000Z",
+            "teamName": TEAM, "agentName": name,
             "message": {"role": "user",
                         "content": f'<teammate-message teammate_id="team-lead">\n{text}\n</teammate-message>'}}
 
@@ -46,8 +47,8 @@ def transcript(path: Path, first: dict | None, fixture: str, sidechain: bool = F
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
 
 
-def member(name: str, prompt: str, backend: str, pane: str, cwd: str) -> dict:
-    return {"name": name, "model": "opus", "prompt": prompt, "backendType": backend,
+def member(name: str, backend: str, pane: str, cwd: str) -> dict:
+    return {"name": name, "model": "opus", "backendType": backend,
             "tmuxPaneId": pane, "cwd": cwd}
 
 
@@ -56,17 +57,17 @@ def member(name: str, prompt: str, backend: str, pane: str, cwd: str) -> dict:
     "name": TEAM, "leadSessionId": "stale-sid",
     "members": [
         {"name": "team-lead", "backendType": "in-process", "tmuxPaneId": "leader", "cwd": LEAD_CWD},
-        member("worker", "brief W", "tmux", "%99991", WORK_CWD),
-        member("helper", "brief H", "in-process", "in-process", LEAD_CWD),
-        member("ghost", "brief G", "tmux", "%99992", WORK_CWD),
-        member("newbie", "brief N", "tmux", "%99993", WORK_CWD),
+        member("worker", "tmux", "%99991", WORK_CWD),
+        member("helper", "in-process", "in-process", LEAD_CWD),
+        member("ghost", "tmux", "%99992", WORK_CWD),
+        member("newbie", "tmux", "%99993", WORK_CWD),
     ],
 }))
 transcript(lead_proj / "lead-sid.jsonl", None, "idle_end_turn")
-transcript(work_proj / "w-sid.jsonl", brief("brief W"), "open_tool_use")
-transcript(work_proj / "g-sid.jsonl", brief("brief G"), "idle_end_turn")
+transcript(work_proj / "w-sid.jsonl", brief("worker", "brief W"), "open_tool_use")
+transcript(work_proj / "g-sid.jsonl", brief("ghost", "brief G"), "idle_end_turn")
 sub = lead_proj / "lead-sid" / "subagents"
-transcript(sub / "agent-ahelper-1.jsonl", {**brief("brief H"), "isSidechain": True}, "idle_end_turn", sidechain=True)
+transcript(sub / "agent-ahelper-1.jsonl", {**brief("helper", "brief H"), "isSidechain": True}, "idle_end_turn", sidechain=True)
 (sub / "agent-ahelper-1.meta.json").write_text(json.dumps(
     {"name": "helper", "teamName": TEAM, "taskKind": "in_process_teammate", "agentType": "claude"}))
 transcript(sub / "agent-ascout-2.jsonl", None, "open_tool_use", sidechain=True)
