@@ -15,7 +15,7 @@ store no spawn prompt, so this is the check that the lookup does not depend on o
 Needs tmux and the cli-patches test harness (`--harness`, default
 ~/.claude/scripts/cli-patches/tests).
 
-Run: cd mcp/team-inbox && uv run python tests/test_live_team.py --binary <claude binary> [--binary ...]
+Run: cd mcp/team-inbox && uv run python tests/test_live_team.py --binary <claude binary> [--binary ...] [--in-process]
 """
 from __future__ import annotations
 
@@ -81,9 +81,16 @@ def script(walk_strings):
     return reply, role
 
 
-def owner_transcripts(projects: Path) -> dict[str, list[Path]]:
-    """Agent name -> transcripts whose rows carry it, read independently of team-inbox."""
+def owner_transcripts(projects: Path, in_process: bool) -> dict[str, list[Path]]:
+    """Agent name -> its transcripts, read independently of team-inbox: for pane teammates the
+    JSONLs whose rows carry the name, for in-process ones the subagent metas naming it."""
     out: dict[str, list[Path]] = {}
+    if in_process:
+        for meta in projects.rglob("subagents/agent-*.meta.json"):
+            name = json.loads(meta.read_text()).get("name")
+            if name:
+                out.setdefault(name, []).append(meta.with_name(meta.name.removesuffix(".meta.json") + ".jsonl"))
+        return out
     for p in projects.rglob("*.jsonl"):
         names = set()
         for line in p.read_text(errors="replace").splitlines():
@@ -98,7 +105,7 @@ def owner_transcripts(projects: Path) -> dict[str, list[Path]]:
     return out
 
 
-def run(binary: Path, h) -> tuple[bool, list[str]]:
+def run(binary: Path, h, in_process: bool = False) -> tuple[bool, list[str]]:
     reply, role = script(h.walk_strings)
     lines: list[str] = []
     ok = True
@@ -108,7 +115,9 @@ def run(binary: Path, h) -> tuple[bool, list[str]]:
         ok &= bool(cond)
         lines.append(f"  {'PASS' if cond else 'FAIL'} {name}" + (f" ({detail})" if detail and not cond else ""))
 
-    with h.MockMessagesAPI(reply) as mock, h.Sandbox(binary, "team-inbox-live", credentials=False) as sb:
+    settings = {"teammateMode": "in-process"} if in_process else {}
+    with h.MockMessagesAPI(reply) as mock, h.Sandbox(binary, "team-inbox-live", settings=settings,
+                                                     credentials=False) as sb:
         g = json.loads((sb.config / ".claude.json").read_text())
         g["customApiKeyResponses"] = {"approved": [API_KEY[-20:]], "rejected": []}
         (sb.config / ".claude.json").write_text(json.dumps(g))
@@ -137,9 +146,9 @@ def run(binary: Path, h) -> tuple[bool, list[str]]:
         cfg = json.loads(teams[0].read_text())
         members = {m["name"]: m for m in cfg["members"]}
         lines.append(f"  team config: prompt stored = {any('prompt' in m for m in cfg['members'])}, "
-                     f"nested spawn = {nested}")
+                     f"nested spawn = {nested}, backends = {sorted({str(m.get('backendType')) for m in cfg['members']})}")
         inbox_state.TEAMS_ROOT, inbox_state.PROJECTS_ROOT = sb.config / "teams", sb.config / "projects"
-        truth = owner_transcripts(sb.config / "projects")
+        truth = owner_transcripts(sb.config / "projects", in_process)
         report = member_status.member_status_report(team)
         blocks = {b.splitlines()[0].split(" ")[0]: b for b in report.split("\n\n")}
         for name in ["alice"] + (["bob"] if nested else []):
@@ -162,6 +171,7 @@ def run(binary: Path, h) -> tuple[bool, list[str]]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
     ap.add_argument("--binary", action="append", required=True, type=Path)
+    ap.add_argument("--in-process", action="store_true", help="also run each binary with in-process teammates")
     ap.add_argument("--harness", type=Path, default=Path.home() / ".claude" / "scripts" / "cli-patches" / "tests")
     a = ap.parse_args()
     if not (a.harness / "_harness.py").is_file():
@@ -172,10 +182,11 @@ def main() -> int:
 
     fails = 0
     for b in a.binary:
-        ok, lines = run(b.expanduser(), h)
-        print(f"{'PASS' if ok else 'FAIL'} {b}")
-        print("\n".join(lines))
-        fails += not ok
+        for in_process in (False, True) if a.in_process else (False,):
+            ok, lines = run(b.expanduser(), h, in_process)
+            print(f"{'PASS' if ok else 'FAIL'} {b}{' (in-process teammates)' if in_process else ''}")
+            print("\n".join(lines))
+            fails += not ok
     return 1 if fails else 0
 
 
